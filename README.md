@@ -11,8 +11,8 @@ With git:
 ```sh
 git clone https://github.com/fengjiachun/cargo-slots ~/.local/share/cargo-slots
 mkdir -p ~/bin
-ln -s ~/.local/share/cargo-slots/cargo-slots ~/bin/cargo-slots
-ln -s cargo-slots ~/bin/cargo
+ln -sf ~/.local/share/cargo-slots/cargo-slots ~/bin/cargo-slots
+ln -sf cargo-slots ~/bin/cargo
 ```
 
 Or with curl:
@@ -21,7 +21,7 @@ Or with curl:
 mkdir -p ~/bin
 curl -fsSL https://raw.githubusercontent.com/fengjiachun/cargo-slots/main/cargo-slots -o ~/bin/cargo-slots
 chmod +x ~/bin/cargo-slots
-ln -s cargo-slots ~/bin/cargo
+ln -sf cargo-slots ~/bin/cargo
 ```
 
 Then put `~/bin` ahead of `~/.cargo/bin` in `~/.zshenv`, the only user startup file that non-interactive `zsh -c` shells read:
@@ -38,7 +38,7 @@ env -i HOME="$HOME" zsh -c 'which cargo'
 # /Users/you/bin/cargo
 ```
 
-Bash: non-interactive `bash -c` reads no startup file by default. Set `PATH` in whatever launches your agents, or point `BASH_ENV` at a file that does. Shells and agents that are already running keep their old `PATH` until restarted.
+Bash: non-interactive `bash -c` reads no startup file by default. Set `PATH` in whatever launches your agents, or point `BASH_ENV` at a file that does. Under zsh, agents that spawn a fresh `zsh -c` per command pick up `~/.zshenv` on the next command; already-open interactive terminal tabs and long-lived processes that invoke `cargo` without a new `zsh` keep their old `PATH` until restarted.
 
 ## How it works
 

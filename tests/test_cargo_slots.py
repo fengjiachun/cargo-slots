@@ -187,7 +187,8 @@ class CargoSlotsTest(unittest.TestCase):
         # The probe ends while acquire() sleeps before its retry.
         with mock.patch.dict(os.environ, {"CARGO_SLOTS": "1", "CARGO_SLOT_WAIT": "0"}), \
                 mock.patch.object(module.time, "sleep", lambda _: os.close(probe)):
-            module.acquire(["build"])
+            slot_fd = module.acquire(["build"])
+        self.addCleanup(os.close, slot_fd)
         self.assertIn("slot1: busy", self.status(CARGO_SLOTS="1"))
 
     def test_waiter_is_locked_and_written_before_it_is_visible(self):
@@ -208,6 +209,25 @@ class CargoSlotsTest(unittest.TestCase):
             module.wait([], ["build"], time.monotonic(), 120)
         self.assertEqual(len(seen), 1)
         self.assertEqual(os.listdir(self.waiting), [])
+
+    def test_heartbeat_does_not_burst_after_clock_jump(self):
+        module = self.load()
+        os.makedirs(self.waiting)
+        ticks = iter([0.0, 500.0, 501.0, 502.0])
+        messages = []
+        calls = [0]
+
+        def try_on_third(_fds, _args):
+            calls[0] += 1
+            return (1, -1) if calls[0] >= 3 else None
+
+        with mock.patch.object(module.time, "monotonic", lambda: next(ticks)), \
+                mock.patch.object(module.time, "sleep", lambda _: None), \
+                mock.patch.object(module, "try_slots", try_on_third), \
+                mock.patch.object(module, "say", messages.append):
+            module.wait([1], ["build"], 0.0, 120.0)
+        waiting_msgs = [m for m in messages if m.startswith("[build-slot] waiting")]
+        self.assertEqual(len(waiting_msgs), 2)
 
     def test_invalid_numbers_warn_and_fall_back(self):
         for value in ("0", "-1", "x", "1.5"):
@@ -283,6 +303,16 @@ class CargoSlotsTest(unittest.TestCase):
                 self.assertEqual(os.listdir(self.waiting), [])
 
     def test_ignored_hangup_stays_ignored(self):
+        with open(self.real, "w") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import os, signal, sys, time\n"
+                "signal.signal(signal.SIGHUP, lambda *_: sys.exit(99))\n"
+                "gate = os.environ['GATE']\n"
+                "open('%s.started.%d' % (gate, os.getppid()), 'w').close()\n"
+                "while not os.path.exists(gate):\n"
+                "    time.sleep(0.05)\n"
+            )
         self.hold("a", CARGO_SLOTS="1")
         p = self.popen("check", ignore=signal.SIGHUP, CARGO_SLOTS="1",
                        GATE=os.path.join(self.home, "b"))
@@ -307,9 +337,11 @@ class CargoSlotsTest(unittest.TestCase):
                     self.assertIn("is this shim, not the real cargo", err)
 
     def test_missing_real_cargo(self):
-        rc, _, err = self.cargo("build", CARGO_SLOT_REAL="/nonexistent/cargo")
-        self.assertEqual(rc, 127)
-        self.assertIn("real cargo not found at /nonexistent/cargo", err)
+        for bad in ("/nonexistent/cargo", self.home):
+            with self.subTest(bad=bad):
+                rc, _, err = self.cargo("build", CARGO_SLOT_REAL=bad)
+                self.assertEqual(rc, 127)
+                self.assertIn("real cargo not found at " + bad, err)
 
     def test_shebang_is_portable(self):
         with open(SCRIPT) as f:

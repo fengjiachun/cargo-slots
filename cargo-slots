@@ -126,7 +126,7 @@ def describe(n):
         return "slot%d: ?" % n
     lab = " [%s]" % r["label"] if r.get("label") else ""
     return "slot%d: %s %s%s since %s" % (
-        n, os.path.basename(r["cwd"]), short(r["cmd"]), lab,
+        n, os.path.basename(r["cwd"]) or r["cwd"], short(r["cmd"]), lab,
         time.strftime("%H:%M", time.localtime(r["start"])))
 
 
@@ -137,7 +137,7 @@ def busy_line(slots, waited=None):
 
 
 def try_slots(fds, args):
-    """Lock the first free slot and return its number, or None if all are busy."""
+    """Lock the first free slot and return (slot number, fd), or None if all are busy."""
     for n, fd in enumerate(fds, 1):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -145,26 +145,40 @@ def try_slots(fds, args):
             continue
         os.ftruncate(fd, 0)
         os.pwrite(fd, record(args), 0)
-        return n
+        return n, fd
     return None
 
 
+def close_others(fds, keep=None):
+    for fd in fds:
+        if fd != keep:
+            os.close(fd)
+
+
 def acquire(args):
-    """Block until a slot is locked. The fds stay open, so it is ours until we exit."""
+    """Block until a slot is locked and return its open fd."""
     slots = positive("CARGO_SLOTS", int, 2)
     report_every = positive("CARGO_SLOT_REPORT_EVERY", float, 120)
     os.makedirs(WAIT_DIR, exist_ok=True)
     fds = [os.open(slot_path(n), os.O_RDWR | os.O_CREAT, 0o644)
            for n in range(1, slots + 1)]
     t0 = time.monotonic()
-    if try_slots(fds, args):
-        return
-    time.sleep(0.025)  # a status() probe may have held a free slot for a moment
-    if not try_slots(fds, args):
-        if os.environ.get("CARGO_SLOT_WAIT") == "0":
-            say(busy_line(slots))
-            sys.exit(75)
-        wait(fds, args, t0, report_every)
+    try:
+        got = try_slots(fds, args)
+        if not got:
+            time.sleep(0.025)  # a status() probe may have held a free slot for a moment
+            got = try_slots(fds, args)
+        if not got:
+            if os.environ.get("CARGO_SLOT_WAIT") == "0":
+                say(busy_line(slots))
+                sys.exit(75)
+            got = wait(fds, args, t0, report_every)
+    except BaseException:
+        close_others(fds)
+        raise
+    _n, fd = got
+    close_others(fds, keep=fd)
+    return fd
 
 
 def wait(fds, args, t0, report_every):
@@ -182,13 +196,14 @@ def wait(fds, args, t0, report_every):
             waited = time.monotonic() - t0
             if waited >= next_report:
                 say(busy_line(len(fds), waited if next_report else None))
-                next_report += report_every
+                next_report = waited + report_every
             time.sleep(1)
-            n = try_slots(fds, args)
-            if n:
+            got = try_slots(fds, args)
+            if got:
+                n, _fd = got
                 say("[build-slot] acquired slot%d after %s" % (
                     n, dur(time.monotonic() - t0)))
-                return
+                return got
     finally:
         unlink(tmp)
         unlink(wait_file)
@@ -198,14 +213,16 @@ def wait(fds, args, t0, report_every):
 
 def die(sig):
     """Terminate by sig, so the caller sees a real signal death."""
-    if sig != signal.SIGKILL:
+    try:
         signal.signal(sig, signal.SIG_DFL)
+    except OSError:
+        pass
     os.kill(os.getpid(), sig)
     return 128 + sig
 
 
 def run(args):
-    # Leave inherited SIG_IGN (nohup) alone until the child has inherited it too.
+    # Leave inherited SIG_IGN (nohup) alone for both the shim and the child.
     caught = [s for s in SIGNALS if signal.getsignal(s) != signal.SIG_IGN]
 
     def interrupt(sig, _frame):
@@ -214,7 +231,7 @@ def run(args):
     try:
         for sig in caught:
             signal.signal(sig, interrupt)
-        acquire(args)
+        slot_fd = acquire(args)
         # From here a signal must reach the child: queue it until there is one.
         queued = []
         for sig in caught:
@@ -222,23 +239,26 @@ def run(args):
     except Interrupted as e:
         return die(e.args[0])
 
-    env = dict(os.environ, CARGO_SLOT_HELD="1")
-    jobs = os.environ.get("CARGO_SLOT_JOBS", "2")
-    if jobs:
-        env.setdefault("CARGO_BUILD_JOBS", jobs)
-    child = subprocess.Popen([REAL] + args, env=env)
+    try:
+        env = dict(os.environ, CARGO_SLOT_HELD="1")
+        jobs = os.environ.get("CARGO_SLOT_JOBS", "2")
+        if jobs:
+            env.setdefault("CARGO_BUILD_JOBS", jobs)
+        child = subprocess.Popen([REAL] + args, env=env)
 
-    def forward(sig, _frame=None):
-        try:
-            child.send_signal(sig)
-        except ProcessLookupError:
-            pass
+        def forward(sig, _frame=None):
+            try:
+                child.send_signal(sig)
+            except ProcessLookupError:
+                pass
 
-    for sig in SIGNALS:
-        signal.signal(sig, forward)
-    for sig in queued:
-        forward(sig)
-    rc = child.wait()
+        for sig in caught:
+            signal.signal(sig, forward)
+        for sig in queued:
+            forward(sig)
+        rc = child.wait()
+    finally:
+        os.close(slot_fd)
     return die(-rc) if rc < 0 else rc
 
 
@@ -279,10 +299,10 @@ def status():
 def main():
     if os.path.basename(sys.argv[0]) == "cargo-slots":
         return status()
-    if not os.access(REAL, os.X_OK):
+    if not (os.path.isfile(REAL) and os.access(REAL, os.X_OK)):
         say("[build-slot] real cargo not found at %s; set CARGO_SLOT_REAL" % REAL)
         return 127
-    if os.path.exists(sys.argv[0]) and os.path.samefile(REAL, sys.argv[0]):
+    if os.path.samefile(REAL, __file__):
         say("[build-slot] %s is this shim, not the real cargo; fix CARGO_SLOT_REAL" % REAL)
         return 1
     args = sys.argv[1:]
