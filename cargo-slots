@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Machine-wide cargo build slots.
+
+Run as `cargo` (a symlink ahead of the real cargo in PATH), compiling
+subcommands take one of CARGO_SLOTS slot locks before running the real cargo;
+everything else is exec'd straight through. Run as `cargo-slots`, print who
+holds and who waits for a slot. See README.md for the environment variables.
+"""
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+REAL = os.environ.get("CARGO_SLOT_REAL") or os.path.join(HOME, ".cargo/bin/cargo")
+DIR = os.environ.get("CARGO_SLOT_DIR") or os.path.join(HOME, ".cache/cargo-slots")
+WAIT_DIR = os.path.join(DIR, "waiting")
+COMPILING = {
+    "build", "b", "check", "c", "test", "t", "nextest", "clippy", "run", "r",
+    "bench", "doc", "d", "install", "sqlness", "fuzz", "udeps", "miri",
+    "flamegraph", "rustc", "rustdoc", "fix",
+}
+# cargo global options that take a separate value before the subcommand.
+VALUE_FLAGS = {"--color", "--config", "-Z", "-C"}
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
+class Interrupted(BaseException):
+    """A termination signal arrived before the real cargo was started."""
+
+
+def say(msg):
+    sys.stderr.write(msg + "\n")
+    sys.stderr.flush()
+
+
+def positive(name, parse, default):
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        value = parse(raw)
+        if 0 < value < float("inf"):
+            return value
+    except ValueError:
+        pass
+    say("[build-slot] ignoring invalid %s=%r, using %s" % (name, raw, default))
+    return default
+
+
+def subcommand(args):
+    i = 1 if args and args[0].startswith("+") else 0
+    while i < len(args):
+        a = args[i]
+        if a in VALUE_FLAGS:
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return a
+    return None
+
+
+def dur(secs):
+    s = int(secs)
+    if s < 60:
+        return "%ds" % s
+    if s < 3600:
+        return "%dm%02ds" % (s // 60, s % 60)
+    return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+def short(cmd, n=70):
+    return cmd if len(cmd) <= n else cmd[: n - 1] + "…"
+
+
+def record(args, **extra):
+    label = os.environ.get("CARGO_SLOT_LABEL") or os.environ.get("T3_THREAD_TITLE")
+    r = {"pid": os.getpid(), "cwd": os.getcwd(),
+         "cmd": " ".join(["cargo"] + args), "start": time.time(),
+         "label": label or ""}
+    r.update(extra)
+    return json.dumps(r).encode()
+
+
+def slot_path(n):
+    return os.path.join(DIR, "slot%d.lock" % n)
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def locked_by_other(path):
+    """True if someone holds an exclusive flock on path."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def describe(n):
+    r = read_json(slot_path(n))
+    if not r:
+        return "slot%d: ?" % n
+    lab = " [%s]" % r["label"] if r.get("label") else ""
+    return "slot%d: %s %s%s since %s" % (
+        n, os.path.basename(r["cwd"]), short(r["cmd"]), lab,
+        time.strftime("%H:%M", time.localtime(r["start"])))
+
+
+def busy_line(slots, waited=None):
+    head = "waiting" if waited is None else "waiting (%s)" % dur(waited)
+    return "[build-slot] %s: %d/%d busy — %s" % (
+        head, slots, slots, "; ".join(describe(n) for n in range(1, slots + 1)))
+
+
+def try_slots(fds, args):
+    """Lock the first free slot and return its number, or None if all are busy."""
+    for n, fd in enumerate(fds, 1):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            continue
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, record(args), 0)
+        return n
+    return None
+
+
+def acquire(args):
+    """Block until a slot is locked. The fds stay open, so it is ours until we exit."""
+    slots = positive("CARGO_SLOTS", int, 2)
+    report_every = positive("CARGO_SLOT_REPORT_EVERY", float, 120)
+    os.makedirs(WAIT_DIR, exist_ok=True)
+    fds = [os.open(slot_path(n), os.O_RDWR | os.O_CREAT, 0o644)
+           for n in range(1, slots + 1)]
+    t0 = time.monotonic()
+    if try_slots(fds, args):
+        return
+    time.sleep(0.025)  # a status() probe may have held a free slot for a moment
+    if not try_slots(fds, args):
+        if os.environ.get("CARGO_SLOT_WAIT") == "0":
+            say(busy_line(slots))
+            sys.exit(75)
+        wait(fds, args, t0, report_every)
+
+
+def wait(fds, args, t0, report_every):
+    wait_file = os.path.join(WAIT_DIR, "%d.json" % os.getpid())
+    tmp = os.path.join(WAIT_DIR, ".tmp.%d.json" % os.getpid())
+    wait_fd = None
+    next_report = 0
+    try:
+        # Publish by rename: status() reaps any visible waiter file that is unlocked.
+        wait_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        fcntl.flock(wait_fd, fcntl.LOCK_EX)
+        os.write(wait_fd, record(args, waiting_since=time.time()))
+        os.rename(tmp, wait_file)
+        while True:
+            waited = time.monotonic() - t0
+            if waited >= next_report:
+                say(busy_line(len(fds), waited if next_report else None))
+                next_report += report_every
+            time.sleep(1)
+            n = try_slots(fds, args)
+            if n:
+                say("[build-slot] acquired slot%d after %s" % (
+                    n, dur(time.monotonic() - t0)))
+                return
+    finally:
+        unlink(tmp)
+        unlink(wait_file)
+        if wait_fd is not None:
+            os.close(wait_fd)
+
+
+def die(sig):
+    """Terminate by sig, so the caller sees a real signal death."""
+    if sig != signal.SIGKILL:
+        signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+    return 128 + sig
+
+
+def run(args):
+    # Leave inherited SIG_IGN (nohup) alone until the child has inherited it too.
+    caught = [s for s in SIGNALS if signal.getsignal(s) != signal.SIG_IGN]
+
+    def interrupt(sig, _frame):
+        raise Interrupted(sig)
+
+    try:
+        for sig in caught:
+            signal.signal(sig, interrupt)
+        acquire(args)
+        # From here a signal must reach the child: queue it until there is one.
+        queued = []
+        for sig in caught:
+            signal.signal(sig, lambda sig, _frame: queued.append(sig))
+    except Interrupted as e:
+        return die(e.args[0])
+
+    env = dict(os.environ, CARGO_SLOT_HELD="1")
+    jobs = os.environ.get("CARGO_SLOT_JOBS", "2")
+    if jobs:
+        env.setdefault("CARGO_BUILD_JOBS", jobs)
+    child = subprocess.Popen([REAL] + args, env=env)
+
+    def forward(sig, _frame=None):
+        try:
+            child.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
+    for sig in SIGNALS:
+        signal.signal(sig, forward)
+    for sig in queued:
+        forward(sig)
+    rc = child.wait()
+    return die(-rc) if rc < 0 else rc
+
+
+def status():
+    now = time.time()
+    for n in range(1, positive("CARGO_SLOTS", int, 2) + 1):
+        p = slot_path(n)
+        if not locked_by_other(p):
+            print("slot%d: free" % n)
+            continue
+        r = read_json(p)
+        if r is None:  # locked, record not written yet
+            print("slot%d: busy ?" % n)
+            continue
+        print("slot%d: busy %s  pid %s  %s%s\n       cwd %s" % (
+            n, dur(now - r["start"]), r["pid"], short(r["cmd"], 100),
+            "  [%s]" % r["label"] if r.get("label") else "", r["cwd"]))
+    waiters = []
+    for name in os.listdir(WAIT_DIR) if os.path.isdir(WAIT_DIR) else []:
+        if name.startswith("."):
+            continue  # not published yet
+        p = os.path.join(WAIT_DIR, name)
+        if not locked_by_other(p):
+            unlink(p)  # waiter died without cleaning up
+            continue
+        r = read_json(p)
+        if r:
+            waiters.append(r)
+    if not waiters:
+        print("waiting: none")
+    for r in sorted(waiters, key=lambda r: r["waiting_since"]):
+        print("waiting: pid %s  waited %s  %s%s\n         cwd %s" % (
+            r["pid"], dur(now - r["waiting_since"]), short(r["cmd"], 100),
+            "  [%s]" % r["label"] if r.get("label") else "", r["cwd"]))
+    return 0
+
+
+def main():
+    if os.path.basename(sys.argv[0]) == "cargo-slots":
+        return status()
+    if not os.access(REAL, os.X_OK):
+        say("[build-slot] real cargo not found at %s; set CARGO_SLOT_REAL" % REAL)
+        return 127
+    if os.path.exists(sys.argv[0]) and os.path.samefile(REAL, sys.argv[0]):
+        say("[build-slot] %s is this shim, not the real cargo; fix CARGO_SLOT_REAL" % REAL)
+        return 1
+    args = sys.argv[1:]
+    if (os.environ.get("CARGO_SLOT_DISABLE") == "1"
+            or os.environ.get("CARGO_SLOT_HELD") == "1"
+            or subcommand(args) not in COMPILING):
+        os.execv(REAL, [REAL] + args)
+    return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
