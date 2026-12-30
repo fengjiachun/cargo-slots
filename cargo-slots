@@ -263,14 +263,16 @@ def try_slots(fds, args, my_key=None, wait_file=None, blocking=True):
                 continue
             fcntl.flock(fd, fcntl.LOCK_UN)
             free.append(n)
-        chosen = pick_free_slot(free, ahead_caps)
-        if chosen is None:
-            return None
-        fd = fds[chosen - 1]
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return None
+        while True:
+            chosen = pick_free_slot(free, ahead_caps)
+            if chosen is None:
+                return None
+            fd = fds[chosen - 1]
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                free.remove(chosen)
         try:
             os.ftruncate(fd, 0)
             os.pwrite(fd, record(args), 0)

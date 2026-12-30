@@ -416,6 +416,22 @@ class CargoSlotsTest(unittest.TestCase):
         self.addCleanup(os.close, slot_fd)
         self.assertIn("slot1: busy", self.status(CARGO_SLOTS="1"))
 
+    def test_shared_lock_on_slot1_falls_through_to_slot2(self):
+        module = self.load()
+        os.makedirs(self.waiting, exist_ok=True)
+        probe = os.open(module.slot_path(1), os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, probe)
+        fcntl.flock(probe, fcntl.LOCK_SH)
+        # A shared lock on slot1 must not stall the queue head when slot2 is free.
+        self.fake_waiter(1001, 100.0, slots=2)
+        self.fake_waiter(1002, 200.0, slots=2)
+        fds = [os.open(module.slot_path(n), os.O_RDWR | os.O_CREAT, 0o644)
+               for n in (1, 2)]
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+        got = module.try_slots(fds, ["check"], (100.0, 1001))
+        self.assertEqual(got, (2, fds[1]))
+
     def test_waiter_is_locked_and_written_before_it_is_visible(self):
         module = self.load()
         os.makedirs(self.waiting)
