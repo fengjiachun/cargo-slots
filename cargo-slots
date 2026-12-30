@@ -6,8 +6,10 @@ subcommands take one of CARGO_SLOTS slot locks before running the real cargo;
 everything else is exec'd straight through. Run as `cargo-slots`, print who
 holds and who waits for a slot. See README.md for the environment variables.
 """
+import contextlib
 import fcntl
 import json
+import math
 import os
 import signal
 import subprocess
@@ -18,6 +20,7 @@ HOME = os.path.expanduser("~")
 REAL = os.environ.get("CARGO_SLOT_REAL") or os.path.join(HOME, ".cargo/bin/cargo")
 DIR = os.environ.get("CARGO_SLOT_DIR") or os.path.join(HOME, ".cache/cargo-slots")
 WAIT_DIR = os.path.join(DIR, "waiting")
+QUEUE_LOCK = os.path.join(DIR, "queue.lock")
 COMPILING = {
     "build", "b", "check", "c", "test", "t", "nextest", "clippy", "run", "r",
     "bench", "doc", "d", "install", "sqlness", "fuzz", "udeps", "miri",
@@ -105,39 +108,77 @@ def unlink(path):
         pass
 
 
-def locked_by_other(path):
-    """True if someone holds an exclusive flock on path."""
+def probe_lock(path):
+    """Return 'locked', 'unlocked', 'missing', or 'error' for path's flock."""
     try:
         fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return "missing"
     except OSError:
-        return False
+        return "error"
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return False
+        return "unlocked"
     except BlockingIOError:
-        return True
+        return "locked"
     finally:
         os.close(fd)
 
 
-def describe(n):
-    r = read_json(slot_path(n))
+def locked_by_other(path):
+    """True if someone holds an exclusive flock on path."""
+    return probe_lock(path) == "locked"
+
+
+@contextlib.contextmanager
+def queue_lock(optional=False):
+    """Serialize waiter publication, dead-waiter reaping, and slot claims."""
+    try:
+        fd = os.open(QUEUE_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        if optional:
+            yield False
+            return
+        raise
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield True
+    finally:
+        os.close(fd)
+
+
+def slot_summary(n):
+    p = slot_path(n)
+    if not locked_by_other(p):
+        return False, "slot%d: reserved" % n
+    r = read_json(p)
     if not r:
-        return "slot%d: ?" % n
+        return True, "slot%d: ?" % n
     lab = " [%s]" % r["label"] if r.get("label") else ""
-    return "slot%d: %s %s%s since %s" % (
+    return True, "slot%d: %s %s%s since %s" % (
         n, os.path.basename(r["cwd"]) or r["cwd"], short(r["cmd"]), lab,
         time.strftime("%H:%M", time.localtime(r["start"])))
 
 
 def busy_line(slots, waited=None):
     head = "waiting" if waited is None else "waiting (%s)" % dur(waited)
+    summaries = [slot_summary(n) for n in range(1, slots + 1)]
+    busy = sum(1 for is_busy, _ in summaries if is_busy)
     return "[build-slot] %s: %d/%d busy — %s" % (
-        head, slots, slots, "; ".join(describe(n) for n in range(1, slots + 1)))
+        head, busy, slots, "; ".join(text for _, text in summaries))
+
+
+def valid_waiter(r):
+    return (isinstance(r, dict)
+            and not isinstance(r.get("waiting_since"), bool)
+            and isinstance(r.get("waiting_since"), (int, float))
+            and math.isfinite(r["waiting_since"])
+            and not isinstance(r.get("pid"), bool)
+            and isinstance(r.get("pid"), int))
 
 
 def waiter_key(r):
-    return (r.get("waiting_since", 0), r.get("pid", 0))
+    return (r["waiting_since"], r["pid"])
 
 
 def waiter_slots(r):
@@ -145,8 +186,8 @@ def waiter_slots(r):
     return s if not isinstance(s, bool) and isinstance(s, int) and s > 0 else 1
 
 
-def live_waiters(skip_pid=None):
-    """Return live waiter records, reaping any unlocked (dead) waiter files."""
+def live_waiters(skip_pid=None, reap=True):
+    """Return valid live waiter records; reap unlocked files when reap=True."""
     try:
         names = os.listdir(WAIT_DIR)
     except OSError:
@@ -157,48 +198,62 @@ def live_waiters(skip_pid=None):
         if name.startswith(".") or name == skip:
             continue  # not published yet, or ourselves
         p = os.path.join(WAIT_DIR, name)
-        if not locked_by_other(p):
-            unlink(p)  # waiter died without cleaning up
+        state = probe_lock(p)
+        if state == "unlocked":
+            if reap:
+                unlink(p)  # waiter died without cleaning up
+            continue
+        if state != "locked":
             continue
         r = read_json(p)
-        if r:
+        if valid_waiter(r):
             waiters.append(r)
     return waiters
 
 
-def blocked_slots(my_key=None):
-    """Highest slot number claimed by a live waiter ahead of my_key (0 if none)."""
-    skip_pid = my_key[1] if my_key is not None else None
-    blocked = 0
-    for r in live_waiters(skip_pid=skip_pid):
-        if my_key is None or waiter_key(r) < my_key:
-            s = waiter_slots(r)
-            if s > blocked:
-                blocked = s
-    return blocked
+def pick_free_slot(free_slots, ahead_caps):
+    """Return the first free slot not needed to satisfy earlier waiters, or None."""
+    remaining = list(free_slots)
+    for cap in sorted(ahead_caps):
+        for i, n in enumerate(remaining):
+            if n <= cap:
+                remaining.pop(i)
+                break
+    return remaining[0] if remaining else None
 
 
-def try_slots(fds, args):
-    """Lock the first free slot and return (slot number, fd), or None if all are busy."""
-    for n, fd in enumerate(fds, 1):
-        if fd is None:
-            continue
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            continue
-        os.ftruncate(fd, 0)
-        os.pwrite(fd, record(args), 0)
-        return n, fd
-    return None
-
-
-def try_unblocked(fds, args, my_key=None):
-    """Try slots not reserved for an earlier live waiter."""
-    skip = blocked_slots(my_key)
-    if skip >= len(fds):
+def try_slots(fds, args, my_key=None):
+    """Lock the first free slot not reserved for an earlier live waiter."""
+    if not fds:
         return None
-    return try_slots([None] * skip + fds[skip:] if skip else fds, args)
+    skip_pid = my_key[1] if my_key is not None else None
+    with queue_lock():
+        ahead_caps = [
+            waiter_slots(r) for r in live_waiters(skip_pid=skip_pid)
+            if my_key is None or waiter_key(r) < my_key
+        ]
+        locked = []
+        try:
+            for n, fd in enumerate(fds, 1):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                locked.append((n, fd))
+            chosen = pick_free_slot([n for n, _ in locked], ahead_caps)
+            result = None
+            for n, fd in locked:
+                if n == chosen:
+                    os.ftruncate(fd, 0)
+                    os.pwrite(fd, record(args), 0)
+                    result = (n, fd)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            return result
+        except BaseException:
+            for _n, fd in locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            raise
 
 
 def close_others(fds, keep=None):
@@ -216,10 +271,10 @@ def acquire(args):
            for n in range(1, slots + 1)]
     t0 = time.monotonic()
     try:
-        got = try_unblocked(fds, args)
+        got = try_slots(fds, args)
         if not got:
             time.sleep(0.025)  # a status() probe may have held a free slot for a moment
-            got = try_unblocked(fds, args)
+            got = try_slots(fds, args)
         if not got:
             if os.environ.get("CARGO_SLOT_WAIT") == "0":
                 say(busy_line(slots))
@@ -241,28 +296,29 @@ def wait(fds, args, t0, report_every):
     try:
         waiting_since = time.time()
         my_key = (waiting_since, os.getpid())
-        # Publish by rename: dead waiters are reaped whenever unlocked files are seen.
+        # Publish under queue_lock so reaping and slot checks cannot race with rename.
         wait_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
         fcntl.flock(wait_fd, fcntl.LOCK_EX)
         os.write(wait_fd, record(args, waiting_since=waiting_since, slots=len(fds)))
-        os.rename(tmp, wait_file)
+        with queue_lock():
+            os.rename(tmp, wait_file)
         while True:
             waited = time.monotonic() - t0
             if waited >= next_report:
                 say(busy_line(len(fds), waited if next_report else None))
                 next_report = waited + report_every
             time.sleep(1)
-            got = try_unblocked(fds, args, my_key)
+            got = try_slots(fds, args, my_key)
             if got:
-                n, _fd = got
-                say("[build-slot] acquired slot%d after %s" % (
-                    n, dur(time.monotonic() - t0)))
-                return got
+                break
     finally:
         unlink(tmp)
         unlink(wait_file)
         if wait_fd is not None:
             os.close(wait_fd)
+    n, _fd = got
+    say("[build-slot] acquired slot%d after %s" % (n, dur(time.monotonic() - t0)))
+    return got
 
 
 def die(sig):
@@ -330,13 +386,16 @@ def status():
         print("slot%d: busy %s  pid %s  %s%s\n       cwd %s" % (
             n, dur(now - r["start"]), r["pid"], short(r["cmd"], 100),
             "  [%s]" % r["label"] if r.get("label") else "", r["cwd"]))
-    waiters = live_waiters()
+    waiters = []
+    if os.path.isdir(WAIT_DIR):
+        with queue_lock(optional=True) as locked:
+            waiters = live_waiters(reap=locked)
     if not waiters:
         print("waiting: none")
     for r in sorted(waiters, key=waiter_key):
         print("waiting: pid %s  waited %s  %s%s\n         cwd %s" % (
-            r["pid"], dur(now - r["waiting_since"]), short(r["cmd"], 100),
-            "  [%s]" % r["label"] if r.get("label") else "", r["cwd"]))
+            r["pid"], dur(now - r["waiting_since"]), short(str(r.get("cmd", "")), 100),
+            "  [%s]" % r["label"] if r.get("label") else "", r.get("cwd", "")))
     return 0
 
 
