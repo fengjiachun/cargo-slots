@@ -45,7 +45,7 @@ Bash: non-interactive `bash -c` reads no startup file by default. Set `PATH` in 
 - **Compile-only allowlist.** `build`, `check`, `test`, `nextest`, `clippy`, `run`, `bench`, `doc`, `install`, `rustc`, `rustdoc`, `fix`, `miri`, `fuzz`, `udeps`, `flamegraph`, `sqlness` and Cargo's short aliases take a slot. Everything else (`fmt`, `metadata`, `tree`, `--version`) is `exec`'d straight into the real cargo.
 - **Kernel locks.** A slot is an exclusive `flock` on `~/.cache/cargo-slots/slotN.lock`, held until the build exits. The kernel drops it however the shim dies, so there are no stale locks.
 - **Nested calls.** The build runs with `CARGO_SLOT_HELD=1`. Any `cargo` it starts passes through under the same slot, so nesting cannot deadlock.
-- **Visible queue.** A queued build publishes a locked waiter file for `cargo-slots` to list, and writes a heartbeat to stderr immediately and every 120 seconds. An agent can tell a queued build from a hung one.
+- **Visible FIFO queue.** A queued build publishes a locked waiter file for `cargo-slots` to list, and writes a heartbeat to stderr immediately and every 120 seconds. An agent can tell a queued build from a hung one. Free slots go to the earliest live waiter (broken by PID); killed waiters lose their lock and are reaped automatically so they never stall the queue.
 - **Signals.** `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` are forwarded to the build. If the build dies from a signal, so does the shim.
 
 ## Output
@@ -92,7 +92,7 @@ Remove the `path=(...)` line from `~/.zshenv`, and the clone if you made one. Ru
 
 ## Non-goals and caveats
 
-- **No daemon, no strict FIFO.** Waiters poll once a second and the first to see a free slot takes it.
+- **No daemon.** Waiters poll once a second, so handoff after a slot frees can take up to a second. FIFO order uses wall-clock timestamps (`waiting_since`), so a backward clock jump can invert arrival order across the jump. A stopped (`SIGSTOP`) waiter still holds its waiter lock and reserves one eligible slot until resumed or killed (stopping a process during the brief `queue.lock` critical section delays queueing operations until it resumes; `cargo-slots` status and `CARGO_SLOT_WAIT=0` do not block on it).
 - **No Windows.** It relies on `flock` and POSIX signals.
 - **Do not share `CARGO_TARGET_DIR` between worktrees.** Builds would hold slots while blocked on Cargo's own build directory lock.
 - **A slot is held for the whole command.** A dev server under `cargo run`, or a long `cargo test`, occupies a slot until it exits. Start those with `CARGO_SLOT_DISABLE=1`, or build first and run the binary directly.

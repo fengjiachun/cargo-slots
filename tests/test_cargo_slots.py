@@ -101,6 +101,27 @@ class CargoSlotsTest(unittest.TestCase):
     def wait_file(self, p):
         return os.path.join(self.waiting, "%d.json" % p.pid)
 
+    def fake_waiter(self, pid, waiting_since, slots=1):
+        """Publish a locked waiter file and return (close_fn, path)."""
+        os.makedirs(self.waiting, exist_ok=True)
+        path = os.path.join(self.waiting, "%d.json" % pid)
+        record = {"pid": pid, "cwd": self.home, "cmd": "cargo check",
+                  "start": waiting_since, "label": "",
+                  "waiting_since": waiting_since}
+        if slots is not None:
+            record["slots"] = slots
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        open_fd = [fd]
+
+        def close():
+            if open_fd:
+                os.close(open_fd.pop())
+
+        self.addCleanup(close)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, json.dumps(record).encode())
+        return close, path
+
     def load(self):
         """Import the script as a module bound to this test's state directory."""
         loader = importlib.machinery.SourceFileLoader("cargo_slots", SCRIPT)
@@ -172,6 +193,210 @@ class CargoSlotsTest(unittest.TestCase):
         self.assertEqual((third.returncode, out), (0, "args=check held=1 jobs=2\n"))
         self.assertEqual(os.listdir(self.waiting), [])
 
+    def test_waiters_acquire_in_fifo_order(self):
+        self.hold("init", CARGO_SLOTS="1")
+        waiters = []
+        for i in range(3):
+            name = "g%d" % i
+            gate = os.path.join(self.home, name)
+            p = self.popen("check", CARGO_SLOTS="1", GATE=gate)
+            self.addCleanup(self.release, name)  # before popen's own cleanups
+            until(lambda proc=p: os.path.exists(self.wait_file(proc)))
+            waiters.append((name, gate, p))
+        self.release("init")
+        for idx, (name, gate, p) in enumerate(waiters):
+            until(lambda g=gate, proc=p: os.path.exists("%s.started.%d" % (g, proc.pid)))
+            for _later_name, later_gate, later_p in waiters[idx + 1:]:
+                self.assertFalse(
+                    os.path.exists("%s.started.%d" % (later_gate, later_p.pid)))
+            self.release(name)
+        for _name, _gate, p in waiters:
+            p.communicate(timeout=TIMEOUT)
+            self.assertEqual(p.returncode, 0)
+        self.assertEqual(os.listdir(self.waiting), [])
+
+    def test_later_waiter_polling_first_yields_to_earlier_waiter(self):
+        module = self.load()
+        os.makedirs(self.waiting, exist_ok=True)
+        self.fake_waiter(1001, 100.0, slots=1)
+        self.fake_waiter(1002, 200.0, slots=1)
+        fd1 = os.open(module.slot_path(1), os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, fd1)
+        # Force the later waiter to poll first while slot1 is free.
+        self.assertIsNone(module.try_slots([fd1], ["check"], (200.0, 1002)))
+        got = module.try_slots([fd1], ["check"], (100.0, 1001))
+        self.assertEqual(got, (1, fd1))
+
+    def test_two_slots_free_simultaneously_serve_first_two_waiters(self):
+        module = self.load()
+        os.makedirs(self.waiting, exist_ok=True)
+        self.fake_waiter(1001, 100.0, slots=2)
+        self.fake_waiter(1002, 200.0, slots=2)
+        self.fake_waiter(1003, 300.0, slots=2)
+        fds = [os.open(module.slot_path(n), os.O_RDWR | os.O_CREAT, 0o644)
+               for n in (1, 2)]
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+        # Third waiter cannot take either free slot while two earlier waiters exist.
+        self.assertIsNone(module.try_slots(fds, ["check"], (300.0, 1003)))
+        # Second waiter polling before first immediately gets slot2, leaving slot1 for first.
+        got2 = module.try_slots(fds, ["check"], (200.0, 1002))
+        self.assertEqual(got2, (2, fds[1]))
+        # Third waiter still yields slot1 to the first waiter.
+        fds_other = [os.open(module.slot_path(n), os.O_RDWR | os.O_CREAT, 0o644)
+                     for n in (1, 2)]
+        for fd in fds_other:
+            self.addCleanup(os.close, fd)
+        self.assertIsNone(module.try_slots(fds_other, ["check"], (300.0, 1003)))
+        # First waiter takes the reserved slot1.
+        got1 = module.try_slots(fds_other, ["check"], (100.0, 1001))
+        self.assertEqual(got1, (1, fds_other[0]))
+
+    def test_claimed_waiter_unlinks_its_file_inside_try_slots(self):
+        module = self.load()
+        os.makedirs(self.waiting, exist_ok=True)
+        _close, head_path = self.fake_waiter(1001, 100.0, slots=2)
+        fds = [os.open(module.slot_path(n), os.O_RDWR | os.O_CREAT, 0o644)
+               for n in (1, 2)]
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+        got = module.try_slots(fds, ["check"], (100.0, 1001), wait_file=head_path)
+        self.assertEqual(got, (1, fds[0]))
+        self.assertFalse(os.path.exists(head_path))
+
+    def test_fail_fast_and_status_do_not_block_on_held_queue_lock(self):
+        os.makedirs(self.waiting, exist_ok=True)
+        qfd = os.open(os.path.join(self.state, "queue.lock"),
+                      os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, qfd)
+        fcntl.flock(qfd, fcntl.LOCK_EX)
+        rc, out, err = self.cargo("build", CARGO_SLOTS="1", CARGO_SLOT_WAIT="0")
+        self.assertEqual((rc, out), (75, ""))
+        self.assertEqual(err, "[build-slot] waiting: 0/1 busy — slot1: reserved\n")
+        self.assertEqual(self.status(CARGO_SLOTS="1"), "slot1: free\nwaiting: none\n")
+
+    def test_fresh_arrival_serializes_behind_publication(self):
+        os.makedirs(self.waiting, exist_ok=True)
+        qfd = os.open(os.path.join(self.state, "queue.lock"),
+                      os.O_RDWR | os.O_CREAT, 0o644)
+        qopen = [qfd]
+        self.addCleanup(lambda: os.close(qopen.pop()) if qopen else None)
+        fcntl.flock(qfd, fcntl.LOCK_EX)
+        # Blocking arrival waits on queue.lock; publish a waiter before releasing it.
+        arrival = self.popen("build", CARGO_SLOTS="1")
+        until(lambda: os.path.exists(os.path.join(self.state, "slot1.lock")))
+        close_head, _ = self.fake_waiter(999998, time.time(), slots=1)
+        os.close(qopen.pop())
+        until(lambda: os.path.exists(self.wait_file(arrival)))
+        self.assertIsNone(arrival.poll())
+        close_head()
+        out, _ = arrival.communicate(timeout=TIMEOUT)
+        self.assertEqual((arrival.returncode, out), (0, "args=build held=1 jobs=2\n"))
+
+    def test_new_arrival_does_not_cut_ahead_of_waiter(self):
+        close_head, head_path = self.fake_waiter(999999, time.time() - 10, slots=1)
+        # slot1 is free, yet a fail-fast arrival must yield and report slot1 as reserved.
+        rc, out, err = self.cargo("build", CARGO_SLOTS="1", CARGO_SLOT_WAIT="0")
+        self.assertEqual((rc, out), (75, ""))
+        self.assertEqual(err, "[build-slot] waiting: 0/1 busy — slot1: reserved\n")
+        # A queueing arrival stays queued across a full polling cycle while head holds its lock.
+        late = self.queue(CARGO_SLOTS="1", CARGO_SLOT_REPORT_EVERY="0.5")
+        first = late.stderr.readline()
+        second = late.stderr.readline()
+        self.assertEqual(first, "[build-slot] waiting: 0/1 busy — slot1: reserved\n")
+        self.assertRegex(second, r"^\[build-slot\] waiting \(\d+s\): 0/1 busy — slot1: reserved\n$")
+        self.assertIsNone(late.poll())
+        close_head()
+        out, err = late.communicate(timeout=TIMEOUT)
+        self.assertEqual((late.returncode, out), (0, "args=check held=1 jobs=2\n"))
+        self.assertRegex(err, r"\[build-slot\] acquired slot1 after \d+s\n$")
+        self.assertFalse(os.path.exists(head_path))
+        self.assertEqual(os.listdir(self.waiting), [])
+
+    def test_dead_head_waiter_does_not_block_queue(self):
+        self.hold("init", CARGO_SLOTS="1")
+        head = self.queue(CARGO_SLOTS="1")
+        second = self.queue(CARGO_SLOTS="1")
+        head.kill()
+        self.assertEqual(head.wait(TIMEOUT), -signal.SIGKILL)
+        self.release("init")
+        out, _ = second.communicate(timeout=TIMEOUT)
+        self.assertEqual((second.returncode, out), (0, "args=check held=1 jobs=2\n"))
+        self.assertEqual(os.listdir(self.waiting), [])
+
+    def test_reap_does_not_unlink_unreadable_waiter_file(self):
+        module = self.load()
+        os.makedirs(self.waiting, exist_ok=True)
+        path = os.path.join(self.waiting, "424242.json")
+        open(path, "w").close()
+        with mock.patch.object(module.os, "open", side_effect=PermissionError):
+            self.assertEqual(module.live_waiters(), [])
+        self.assertTrue(os.path.exists(path))
+
+    def test_malformed_and_unrelated_files_are_handled_safely(self):
+        os.makedirs(self.waiting, exist_ok=True)
+        notes = os.path.join(self.waiting, "notes.txt")
+        open(notes, "w").close()
+        fifo_path = os.path.join(self.waiting, "900099.json")
+        os.mkfifo(fifo_path)
+        samples = [
+            ("900001.json", b'["oops"]'),
+            ("900002.json", b'{"waiting_since": "bad", "pid": 900002}'),
+            ("900003.json", b'{"waiting_since": NaN, "pid": 900003}'),
+            ("900004.json", b'{'),
+            ("900005.json", ('{"waiting_since": %s, "pid": 900005}' % ("9" * 310)).encode()),
+            ("900006.json", b"[" * 2000 + b"]" * 2000),
+        ]
+        for name, data in samples:
+            fd = os.open(os.path.join(self.waiting, name),
+                         os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            self.addCleanup(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.write(fd, data)
+        rc, out, err = self.cargo("build", CARGO_SLOTS="1")
+        self.assertEqual((rc, out, err), (0, "args=build held=1 jobs=2\n", ""))
+        self.assertEqual(self.status(CARGO_SLOTS="1"), "slot1: free\nwaiting: none\n")
+        self.assertTrue(os.path.exists(notes))
+        self.assertTrue(os.path.exists(fifo_path))
+
+    def test_mixed_slot_counts_do_not_block_higher_slot(self):
+        # An earlier waiter with CARGO_SLOTS=1 reserves slot1, not slot2.
+        self.fake_waiter(999991, time.time() - 10, slots=1)
+        # Hold slot2 while leaving slot1 free: a CARGO_SLOTS=2 arrival must not steal slot1.
+        os.makedirs(self.state, exist_ok=True)
+        slot2 = os.open(os.path.join(self.state, "slot2.lock"),
+                        os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, slot2)
+        fcntl.flock(slot2, fcntl.LOCK_EX)
+        rc, _, err = self.cargo("build", CARGO_SLOTS="2", CARGO_SLOT_WAIT="0")
+        self.assertEqual(rc, 75)
+        self.assertEqual(err, "[build-slot] waiting: 1/2 busy — slot1: reserved; slot2: ?\n")
+        # Once slot2 frees, the CARGO_SLOTS=2 arrival takes slot2 without waiting for slot1.
+        fcntl.flock(slot2, fcntl.LOCK_UN)
+        rc, out, _ = self.cargo("build", CARGO_SLOTS="2", CARGO_SLOT_WAIT="0")
+        self.assertEqual((rc, out), (0, "args=build held=1 jobs=2\n"))
+        with open(os.path.join(self.state, "slot2.lock")) as f:
+            self.assertEqual(json.load(f)["cmd"], "cargo build")
+        self.assertEqual(os.path.getsize(os.path.join(self.state, "slot1.lock")), 0)
+
+    def test_same_timestamp_breaks_tie_by_pid(self):
+        module = self.load()
+        os.makedirs(self.waiting, exist_ok=True)
+        self.fake_waiter(100, 1000.0, slots=1)
+        self.fake_waiter(200, 1000.0, slots=1)
+        fd1 = os.open(module.slot_path(1), os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, fd1)
+        self.assertIsNone(module.try_slots([fd1], ["check"], (1000.0, 200)))
+        self.assertIsNone(module.try_slots([fd1], ["check"], (1000.0, 150)))
+        self.assertEqual(module.try_slots([fd1], ["check"], (1000.0, 100)), (1, fd1))
+
+    def test_waiter_without_slots_field_still_protects_slot1(self):
+        self.fake_waiter(999992, time.time() - 10, slots=None)
+        rc, _, _ = self.cargo("build", CARGO_SLOTS="1", CARGO_SLOT_WAIT="0")
+        self.assertEqual(rc, 75)
+        rc, out, _ = self.cargo("build", CARGO_SLOTS="2", CARGO_SLOT_WAIT="0")
+        self.assertEqual((rc, out), (0, "args=build held=1 jobs=2\n"))
+
     def test_fail_fast_when_busy(self):
         self.hold(CARGO_SLOTS="1")
         rc, out, err = self.cargo("build", CARGO_SLOTS="1", CARGO_SLOT_WAIT="0")
@@ -191,6 +416,22 @@ class CargoSlotsTest(unittest.TestCase):
         self.addCleanup(os.close, slot_fd)
         self.assertIn("slot1: busy", self.status(CARGO_SLOTS="1"))
 
+    def test_shared_lock_on_slot1_falls_through_to_slot2(self):
+        module = self.load()
+        os.makedirs(self.waiting, exist_ok=True)
+        probe = os.open(module.slot_path(1), os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, probe)
+        fcntl.flock(probe, fcntl.LOCK_SH)
+        # A shared lock on slot1 must not stall the queue head when slot2 is free.
+        self.fake_waiter(1001, 100.0, slots=2)
+        self.fake_waiter(1002, 200.0, slots=2)
+        fds = [os.open(module.slot_path(n), os.O_RDWR | os.O_CREAT, 0o644)
+               for n in (1, 2)]
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+        got = module.try_slots(fds, ["check"], (100.0, 1001))
+        self.assertEqual(got, (2, fds[1]))
+
     def test_waiter_is_locked_and_written_before_it_is_visible(self):
         module = self.load()
         os.makedirs(self.waiting)
@@ -199,6 +440,7 @@ class CargoSlotsTest(unittest.TestCase):
         def rename(src, dst):
             self.assertTrue(os.path.basename(src).startswith("."))
             self.assertTrue(module.locked_by_other(src))
+            self.assertTrue(module.locked_by_other(module.QUEUE_LOCK))
             self.assertIn("waiting_since", module.read_json(src))
             self.assertFalse(os.path.exists(dst))
             seen.append(dst)
@@ -217,7 +459,7 @@ class CargoSlotsTest(unittest.TestCase):
         messages = []
         calls = [0]
 
-        def try_on_third(_fds, _args):
+        def try_on_third(_fds, _args, _my_key=None, **_kwargs):
             calls[0] += 1
             return (1, -1) if calls[0] >= 3 else None
 
