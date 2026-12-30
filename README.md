@@ -92,7 +92,7 @@ Remove the `path=(...)` line from `~/.zshenv`, and the clone if you made one. Ru
 
 ## Non-goals and caveats
 
-- **No daemon.** Waiters poll once a second, so handoff after a slot frees can take up to a second. FIFO order uses wall-clock timestamps (`waiting_since`), so a backward clock jump can invert arrival order across the jump; a stopped (`SIGSTOP`) waiter still holds its waiter lock and reserves one eligible slot until resumed or killed.
+- **No daemon.** Waiters poll once a second, so handoff after a slot frees can take up to a second. FIFO order uses wall-clock timestamps (`waiting_since`), so a backward clock jump can invert arrival order across the jump. A stopped (`SIGSTOP`) waiter still holds its waiter lock and reserves one eligible slot until resumed or killed (stopping a process during the brief `queue.lock` critical section delays queueing operations until it resumes; `cargo-slots` status and `CARGO_SLOT_WAIT=0` do not block on it).
 - **No Windows.** It relies on `flock` and POSIX signals.
 - **Do not share `CARGO_TARGET_DIR` between worktrees.** Builds would hold slots while blocked on Cargo's own build directory lock.
 - **A slot is held for the whole command.** A dev server under `cargo run`, or a long `cargo test`, occupies a slot until it exits. Start those with `CARGO_SLOT_DISABLE=1`, or build first and run the binary directly.
